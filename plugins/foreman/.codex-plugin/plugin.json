@@ -1,0 +1,37 @@
+{
+  "name": "foreman",
+  "version": "0.1.0",
+  "description": "Foreman mode: your expensive model plans, briefs and inspects; cheaper worker subagents write the code. Hooks block the main model from editing, so delegation cannot be skipped.",
+  "author": {
+    "name": "Atalay Doganay",
+    "url": "https://github.com/AtalayDoganay"
+  },
+  "homepage": "https://github.com/AtalayDoganay/Atalay-s-Claude-and-Codex-Skills",
+  "repository": "https://github.com/AtalayDoganay/Atalay-s-Claude-and-Codex-Skills",
+  "license": "MIT",
+  "keywords": [
+    "subagents",
+    "delegation",
+    "model-routing",
+    "usage",
+    "cost"
+  ],
+  "skills": "./skills/",
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "displayName": "Foreman",
+    "shortDescription": "Big model plans, cheap workers code",
+    "longDescription": "Foreman mode: your expensive model plans, briefs and inspects; cheaper worker subagents write the code. Hooks block the main model from editing, so delegation cannot be skipped.",
+    "developerName": "Atalay Doganay",
+    "category": "Productivity",
+    "capabilities": [
+      "Instructions",
+      "Lifecycle hooks"
+    ],
+    "websiteURL": "https://github.com/AtalayDoganay/Atalay-s-Claude-and-Codex-Skills",
+    "defaultPrompt": [
+      "foreman status",
+      "Add a dark-mode toggle to the settings page."
+    ]
+  }
+}

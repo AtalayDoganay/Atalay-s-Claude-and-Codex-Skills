@@ -1,0 +1,17 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "atalay-skills",
+  "description": "Atalay Doganay's skills and plugins for Claude Code and Codex.",
+  "owner": {
+    "name": "Atalay Doganay",
+    "url": "https://github.com/AtalayDoganay"
+  },
+  "plugins": [
+    {
+      "name": "foreman",
+      "description": "Foreman mode: your expensive model plans, briefs and inspects; cheaper worker subagents write the code. Hooks block the main model from editing, so delegation cannot be skipped.",
+      "source": "./plugins/foreman",
+      "category": "productivity"
+    }
+  ]
+}

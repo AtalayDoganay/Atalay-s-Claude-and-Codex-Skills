@@ -1,0 +1,20 @@
+{
+  "name": "atalay-skills",
+  "interface": {
+    "displayName": "Atalay's Claude and Codex Skills"
+  },
+  "plugins": [
+    {
+      "name": "foreman",
+      "source": {
+        "source": "local",
+        "path": "./plugins/foreman"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

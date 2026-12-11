@@ -1,0 +1,5 @@
+{
+  "name": "foreman-bench-fixture",
+  "private": true,
+  "scripts": { "test": "node --test" }
+}

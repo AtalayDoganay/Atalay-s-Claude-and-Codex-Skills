@@ -60,7 +60,7 @@ if (host === 'claude') {
   if (effort) a.push('--effort', effort);
   if (arm !== 'baseline') a.push('--plugin-dir', PLUGIN);
   // The foreman arm measures Claude workers alone, as before the Codex worker existed.
-  const env = { ...process.env, FOREMAN_CODEX: arm === 'foreman-codex' ? '' : 'off' };
+  const env = { ...process.env, FOREMAN_CODEX: arm === 'foreman-codex' ? 'on' : 'off' };
   if (arm === 'foreman-codex' && !env.CODEX_HOME) throw new Error('foreman-codex needs CODEX_HOME, to count its Codex jobs');
   const win = process.platform === 'win32';
   r = spawnSync('claude', win ? a.map(x => `"${x}"`) : a, { cwd: work, env, input: prompt, encoding: 'utf8', maxBuffer: 1 << 28, timeout: 30 * 60e3, shell: win });

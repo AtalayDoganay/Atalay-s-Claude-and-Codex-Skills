@@ -175,7 +175,8 @@ test('hooks.json PreToolUse matcher covers every tool the gate handles', () => {
 
 // --- the Codex worker, Claude Code side ---
 const FAKE_CODEX = path.join(__dirname, 'fixtures', 'fake-codex.js');
-const WITH_CODEX = { FOREMAN_CODEX_BIN: FAKE_CODEX };
+const INSTALLED = { FOREMAN_CODEX_BIN: FAKE_CODEX };               // Codex on PATH, nothing asked
+const WITH_CODEX = { ...INSTALLED, FOREMAN_CODEX: 'on' };           // and switched on for every session
 const SCRIPT = path.join(PLUGIN, 'scripts', 'codex-worker.js').split(path.sep).join('/');
 const job = (extra = '', body = 'Goal: add reset()\nDone when: npm test passes') =>
   `node "${SCRIPT}" --tier quick${extra} <<'BRIEF'\n${body}\nBRIEF`;
@@ -190,11 +191,34 @@ test('codex worker: session start and reminder name the command when Codex is in
   assert.match(reminder, /haiku\/low/, 'Claude workers stay available');
   assert.ok(reminder.length < 900, `reminder is ${reminder.length} chars`);
 });
-test('codex worker: off when the CLI is missing or FOREMAN_CODEX=off', () => {
-  assert.match(run('SessionStart', { source: 'startup' }).additionalContext, /Codex worker: off \(the Codex CLI is not on PATH\)/);
-  assert.match(run('SessionStart', { source: 'startup' }, 'claude', { ...WITH_CODEX, FOREMAN_CODEX: 'off' }).additionalContext, /FOREMAN_CODEX=off/);
-  assert.doesNotMatch(run('UserPromptSubmit', { prompt: 'x' }).additionalContext, /Codex/);
+test('codex worker: off by default, even with Codex installed: Claude uses only Claude', () => {
+  assert.doesNotMatch(run('SessionStart', { source: 'startup' }, 'claude', INSTALLED).additionalContext, /Codex worker: on|codex-worker\.js/);
+  assert.doesNotMatch(run('UserPromptSubmit', { prompt: 'add a button' }, 'claude', INSTALLED).additionalContext, /Codex/);
+  const o = run('PreToolUse', bash(job()), 'claude', INSTALLED);
+  assert.ok(denied(o));
+  assert.match(o.permissionDecisionReason, /off by default.*foreman:worker/);
+  assert.match(run('SessionStart', { source: 'startup' }, 'claude', { ...INSTALLED, FOREMAN_CODEX: 'off' }).additionalContext, /^# Foreman/);
+});
+test('codex worker: switched on but the CLI is missing says so; Codex sessions never get it', () => {
+  assert.match(run('SessionStart', { source: 'startup' }, 'claude', { FOREMAN_CODEX: 'on' }).additionalContext, /Codex worker: off \(the Codex CLI is not on PATH\)/);
   assert.doesNotMatch(run('SessionStart', { source: 'startup' }, 'codex', WITH_CODEX).additionalContext, /Codex worker: on/);
+});
+test('"use Claude and Codex together" in the user message turns it on for the session', () => {
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'foreman-'));
+  const env = baseEnv({ ...INSTALLED, CLAUDE_PLUGIN_DATA: data });
+  const t = { transcript_path: 'C:\\Users\\u\\.claude\\projects\\p\\abc.jsonl' };
+  assert.doesNotMatch(runIn(env, 'UserPromptSubmit', { ...t, prompt: 'does codex support hooks? compare it with claude' }).additionalContext, /Codex worker/, 'a mention is not a request');
+  const o = runIn(env, 'UserPromptSubmit', { ...t, prompt: 'Use Claude and Codex together and add a reset button' }).additionalContext;
+  assert.match(o, /asked for Claude and Codex together: the Codex worker is on/);
+  assert.match(o, /First choice, the Codex worker/);
+  assert.strictEqual(runIn(env, 'PreToolUse', { ...t, ...bash(job()) }), null);
+  assert.match(runIn(env, 'UserPromptSubmit', { ...t, prompt: 'now add a title' }).additionalContext, /First choice, the Codex worker/, 'stays on');
+  assert.match(runIn(env, 'UserPromptSubmit', { ...t, prompt: 'foreman codex off' }).additionalContext, /the user turned it off/);
+  assert.ok(denied(runIn(env, 'PreToolUse', { ...t, ...bash(job()) })));
+});
+test('"Claude and Codex together" without Codex installed: the foreman is told to say so', () => {
+  const o = run('UserPromptSubmit', { prompt: 'use codex and claude together please' });
+  assert.match(o.additionalContext, /cannot run \(the Codex CLI is not on PATH\)/);
 });
 test('codex worker: a well-formed job is allowed; the brief is never parsed as commands', () => {
   assert.strictEqual(run('PreToolUse', bash(job()), 'claude', WITH_CODEX), null);
@@ -236,7 +260,7 @@ test('codex worker: reading the script is just a read', () => {
   assert.strictEqual(run('PreToolUse', bash(`cat "${SCRIPT}"`, {}), 'claude', WITH_CODEX), null);
 });
 test('codex worker: refused when Codex is off, with the Claude worker recipe', () => {
-  const o = run('PreToolUse', bash(job()), 'claude');
+  const o = run('PreToolUse', bash(job()), 'claude', { FOREMAN_CODEX: 'on' });
   assert.ok(denied(o));
   assert.match(o.permissionDecisionReason, /Codex worker is off.*foreman:worker/);
 });

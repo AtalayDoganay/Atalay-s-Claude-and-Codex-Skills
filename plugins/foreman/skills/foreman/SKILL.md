@@ -34,18 +34,18 @@ Every turn you take re-reads this whole conversation at your price, so the cheap
 
 ## Workers
 
-- **Codex worker**, in Claude Code when the session start says it is on: the first choice for every job. It runs the job with `codex exec` on the user's Codex plan, so the job costs Claude only your brief and its report. On Windows its sandbox blocks test runners from starting child processes, so it runs the same tests in one process. That result is the check: take it as you would `npm test`. Use the Bash tool with `timeout: 600000`, and pass the tier only; the brief goes in a quoted heredoc:
+- **Claude worker**, the default in Claude Code: `Agent` with `subagent_type: "foreman:worker"`, the tier's `model` and `effort`, and `run_in_background: false`. Read-only research can use `Explore` with a tier.
+- **On Codex**: `spawn_agent` with the tier's `model` and `reasoning_effort`, `fork_turns: "none"` (or `agent_type: "worker"` where that is the schema), then `wait`.
+- **Codex worker**, in Claude Code only when the user turns it on: they type `foreman codex on` or ask for Claude and Codex together, and the hook then gives you its command. While it is on, it is the first choice for every job, and Claude workers take a job when it fails to start or runs beside it. It runs the job with `codex exec` on the user's Codex plan, so the job costs Claude only your brief and its report. On Windows its sandbox blocks test runners from starting child processes, so it runs the same tests in one process. That result is the check: take it as you would `npm test`. Use the Bash tool with `timeout: 600000`, and pass the tier only; the brief goes in a quoted heredoc:
   ```
-  node "<path from the session start>" --tier quick <<'BRIEF'
+  node "<path the hook gave you>" --tier quick <<'BRIEF'
   Goal: ...
   BRIEF
   git status --short; git diff
   ```
   The read-only lines after `BRIEF` are your inspection: the report and the diff come back in one call.
-- **Claude worker**: `Agent` with `subagent_type: "foreman:worker"`, the tier's `model` and `effort`, and `run_in_background: false`. Use it when the Codex worker is off or failed to start, and for a job that runs beside a Codex job. Read-only research can use `Explore` with a tier.
-- **On Codex**: `spawn_agent` with the tier's `model` and `reasoning_effort`, `fork_turns: "none"` (or `agent_type: "worker"` where that is the schema), then `wait`.
 
-Independent jobs run at the same time: in one message, the Codex job with `run_in_background: true` and the other jobs as Claude workers. The Codex report arrives as a notification; then inspect everything once.
+While the Codex worker is on, independent jobs run at the same time: in one message, the Codex job with `run_in_background: true` and the other jobs as Claude workers. The Codex report arrives as a notification; then inspect everything once.
 
 Every spawn names its model and effort. A spawn without them, or a fork of this conversation, runs on your own expensive model with your whole context, and the hook refuses it.
 

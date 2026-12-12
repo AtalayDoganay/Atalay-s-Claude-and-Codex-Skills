@@ -75,7 +75,7 @@ function body(file) {
 }
 
 // ---------- per-session switches, set only from a user prompt ----------
-// kind "paused": foreman mode off. kind "codex-off": no Codex worker.
+// kind "paused": foreman mode off. kinds "codex-on" / "codex-off": the user's Codex worker choice.
 function flagFile(host, sessionId, kind) {
   const dir = host === 'codex'
     ? process.env.PLUGIN_DATA || path.join(os.homedir(), '.codex', 'foreman')
@@ -99,18 +99,30 @@ function setPaused(host, sessionId, paused, kind = 'paused') {
 }
 
 // ---------- the Codex worker (Claude Code only) ----------
+// Off unless the user asks: a Claude session spends only Claude usage until
+// they type `foreman codex on`, ask for Claude and Codex together, or set
+// FOREMAN_CODEX=on for every session.
+const DEFAULT_OFF = 'off by default';
+const TOGETHER = /\b(claude\s*(and|&|\+)\s*codex|codex\s*(and|&|\+)\s*claude)\s+together\b/i;
+
+function setCodex(host, sessionId, on) {
+  setPaused(host, sessionId, on, 'codex-on');
+  setPaused(host, sessionId, !on, 'codex-off');
+}
+
 // Why the Codex worker is off for this session, or '' when it is on.
 function codexOff(host, sessionId) {
   if (host !== 'claude') return 'it is for Claude Code sessions';
-  if (/^(off|0|false)$/i.test(process.env.FOREMAN_CODEX || '')) return 'FOREMAN_CODEX=off is set';
   if (isPaused(host, sessionId, 'codex-off')) return 'the user turned it off';
+  if (!isPaused(host, sessionId, 'codex-on') && !/^(on|1|true)$/i.test(process.env.FOREMAN_CODEX || '')) return DEFAULT_OFF;
   if (!findCodex()) return 'the Codex CLI is not on PATH';
   return '';
 }
 
+// Nothing at all while it is simply off by default: Codex stays out of the session.
 function codexNote(host, sessionId) {
-  if (host !== 'claude') return '';
   const off = codexOff(host, sessionId);
+  if (host !== 'claude' || off === DEFAULT_OFF) return '';
   return off
     ? `\n\nCodex worker: off (${off}). Send every job to a Claude worker.`
     : `\n\nCodex worker: on. Run it with the Bash tool, timeout 600000:\n${CODEX_CMD}\n<the brief>\nBRIEF`;
@@ -164,7 +176,7 @@ function onUserPromptSubmit(input, host) {
   const toggle = /^\s*\/?foreman\s+(codex\s+)?(off|on|status)\s*[.!]?\s*$/i.exec(String(input.prompt || ''));
   if (toggle && toggle[1]) {
     const cmd = toggle[2].toLowerCase();
-    if (cmd !== 'status') setPaused(host, input.session_id, cmd === 'off', 'codex-off');
+    if (cmd !== 'status') setCodex(host, input.session_id, cmd === 'on');
     const off = codexOff(host, input.session_id);
     context('UserPromptSubmit', (off ? `The Codex worker is off for this session (${off}). Send jobs to Claude workers.`
       : `The Codex worker is on for this session. Run it with the Bash tool, timeout 600000:\n${CODEX_CMD}\n<the brief>\nBRIEF`) +
@@ -181,7 +193,15 @@ function onUserPromptSubmit(input, host) {
     return;
   }
   if (isPaused(host, input.session_id)) return;
-  context('UserPromptSubmit', REMINDER[host](input.model, !codexOff(host, input.session_id)));
+  // "Use Claude and Codex together" anywhere in the user's message turns the Codex worker on.
+  let asked = '';
+  if (host === 'claude' && TOGETHER.test(String(input.prompt || '')) && !isPaused(host, input.session_id, 'codex-on')) {
+    setCodex(host, input.session_id, true);
+    const off = codexOff(host, input.session_id);
+    asked = off ? `The user asked for Claude and Codex together, but the Codex worker cannot run (${off}): tell them, and use Claude workers.\n\n`
+      : `The user asked for Claude and Codex together: the Codex worker is on for this session.${codexNote(host, input.session_id)}\n\n`;
+  }
+  context('UserPromptSubmit', asked + REMINDER[host](input.model, !codexOff(host, input.session_id)));
 }
 
 function onSubagentStart(input, host) {

@@ -50,7 +50,7 @@ Primary sources: [Claude Code hooks](https://code.claude.com/docs/en/hooks), [su
 | 18 | The model switching foreman off | A gate the model can disable is no gate | `foreman off/on` is read only from the user's own prompt (UserPromptSubmit), per session. |
 | 19 | Gaps no hook covers | Claude docs: PreToolUse does not fire for `!` commands; `--bare` skips plugins; `CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1` overrides routing; MCP tools can write files | Documented under Limits. |
 | 20 | Delegation can cost more than it saves | Anthropic: multi-agent runs use about 15x the tokens; model-router: +16% | Measured below, with the losing cases reported too. |
-| 21 | A Claude session can only spend Claude usage | Each plan has its own limit | The Codex worker: on Claude Code, when `codex` is on PATH, the foreman sends jobs to `scripts/codex-worker.js`, which runs `codex exec` on the user's Codex plan. Claude pays for the brief and a four-line report. |
+| 21 | A Claude session can only spend Claude usage | Each plan has its own limit | The Codex worker: on Claude Code, once the user turns it on, the foreman sends jobs to `scripts/codex-worker.js`, which runs `codex exec` on the user's Codex plan. Claude pays for the brief and a four-line report. |
 | 22 | Letting the foreman run one command could open the shell gate | Any allowed command is a way to run code | The hook allows exactly one shape: `node "<this plugin>/scripts/codex-worker.js" --tier T` with a quoted heredoc, plus read-only commands (a `git diff` after the job inspects it in the same call). No writing command, redirect, second job, other script path or unknown flag. Tested with escape attempts. |
 | 23 | An unquoted heredoc runs `$(...)` inside the brief | bash expands unquoted heredoc bodies | Only a quoted delimiter (`<<'BRIEF'`) passes. |
 | 24 | Bash's default 2-minute timeout kills a Codex job | Claude Code Bash default timeout | The hook requires `timeout` of 5 minutes or more, or `run_in_background`. The script stops Codex itself after 9 minutes and says so. |
@@ -59,7 +59,8 @@ Primary sources: [Claude Code hooks](https://code.claude.com/docs/en/hooks), [su
 | 27 | A foreground job blocks the next tool call | Claude Code runs a writing Bash call before the next one | Parallel jobs: the Codex job with `run_in_background: true`, Claude workers in the same message. Verified that headless Claude wakes on the job's completion. |
 | 28 | `codex exec` prints a long event log | Every command and its output | The script parses `--json` events and returns only the final message plus one usage line. |
 | 29 | A Claude worker passing its job on to Codex | Two layers of start-up cost | Refused by the hook. |
-| 30 | Codex missing, logged out, or the model not on the plan | Not every user has Codex | The hook checks PATH and turns the Codex worker off with a reason; other failures come back as a short report and the job goes to a Claude worker. `foreman codex off` and `FOREMAN_CODEX=off` switch it off. |
+| 30 | Codex missing, logged out, or the model not on the plan | Not every user has Codex | The hook checks PATH and turns the Codex worker off with a reason; other failures come back as a short report and the job goes to a Claude worker. |
+| 31 | Spending a second plan the user did not ask for | Codex usage has its own limits | Off by default: Claude uses only Claude workers until the user types `foreman codex on`, writes "Claude and Codex together" in a message, or sets `FOREMAN_CODEX=on`. Like `foreman off`, the switch is read only from the user's own prompt, never from the model. |
 
 ## Measured results
 

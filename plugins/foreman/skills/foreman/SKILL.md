@@ -2,8 +2,8 @@
 name: foreman
 description: >
   Foreman mode: the expensive main model plans, briefs and inspects while
-  cheaper worker subagents write the code, so high-tier sessions spend less
-  usage. Use on any coding task in Claude Code or Codex, and when the user says
+  cheaper workers write the code (Claude subagents, or Codex runs that spend
+  the Codex plan), so high-tier sessions spend less usage. Use on any coding task in Claude Code or Codex, and when the user says
   "foreman", "delegate", or "save usage".
 ---
 
@@ -22,18 +22,30 @@ Every turn you take re-reads this whole conversation at your price, so the cheap
 3. Pick each job's tier from the table. When unsure, quick: your inspection catches a weak result, and step 6 moves it up.
 4. Write the brief from the request and the file names (`git ls-files`); the worker reads the contents. Spawn in the foreground and wait for the report; several independent jobs go out as several spawns in one message, each on its own files.
 5. Inspect once, after the report: one `git diff`, plus the check result the worker quoted. That quoted result is your test run; a second worker to repeat it doubles the cost. Open a whole file only when the diff leaves a question. Then tell the user what changed.
-6. A failed job goes one tier up, with the failure added to the brief. Retry the same tier only when your brief caused the failure.
+6. A failed job goes one tier up, with the failure added to the brief. Retry the same tier only when your brief caused the failure. A Codex job that fails to start (not logged in, model not on the plan, sandbox error) goes to a Claude worker at the same tier.
 
 ## Tiers
 
-| Tier | Jobs | Claude Code | Codex |
+| Tier | Jobs | Claude worker | Codex (the Codex worker, or your spawns on Codex) |
 |------|------|-------------|-------|
 | quick | work your brief fully specifies, even across a few files: a button, a rename, copy or style, a small feature, tests; fixing failing tests; running a build or test and reporting; finding where something lives | `model: "haiku"`, `effort: "low"` | `model: "gpt-6-luna"` (your account's cheapest; `codex debug models` lists them), `reasoning_effort: "low"` |
 | standard | work that needs design decisions your brief leaves open, a refactor inside one module, a quick job that failed | `model: "sonnet"`, `effort: "medium"` | your own model, `reasoning_effort: "low"` |
 | deep | a bug with an unknown cause, concurrency, security, data migrations, cross-cutting changes, a job standard failed | `model: "opus"`, `effort: "high"` | your own model, `reasoning_effort: "high"` |
 
-- Claude Code: spawn `subagent_type: "foreman:worker"` with the tier's `model` and `effort`, and `run_in_background: false`. Read-only research can use `Explore` with a tier.
-- Codex: `spawn_agent` with the tier's `model` and `reasoning_effort`, `fork_turns: "none"` (or `agent_type: "worker"` where that is the schema), then `wait`.
+## Workers
+
+- **Codex worker**, in Claude Code when the session start says it is on: the first choice for every job. It runs the job with `codex exec` on the user's Codex plan, so the job costs Claude only your brief and its report. On Windows its sandbox blocks test runners from starting child processes, so it runs the same tests in one process. That result is the check: take it as you would `npm test`. Use the Bash tool with `timeout: 600000`, and pass the tier only; the brief goes in a quoted heredoc:
+  ```
+  node "<path from the session start>" --tier quick <<'BRIEF'
+  Goal: ...
+  BRIEF
+  git status --short; git diff
+  ```
+  The read-only lines after `BRIEF` are your inspection: the report and the diff come back in one call.
+- **Claude worker**: `Agent` with `subagent_type: "foreman:worker"`, the tier's `model` and `effort`, and `run_in_background: false`. Use it when the Codex worker is off or failed to start, and for a job that runs beside a Codex job. Read-only research can use `Explore` with a tier.
+- **On Codex**: `spawn_agent` with the tier's `model` and `reasoning_effort`, `fork_turns: "none"` (or `agent_type: "worker"` where that is the schema), then `wait`.
+
+Independent jobs run at the same time: in one message, the Codex job with `run_in_background: true` and the other jobs as Claude workers. The Codex report arrives as a notification; then inspect everything once.
 
 Every spawn names its model and effort. A spawn without them, or a fork of this conversation, runs on your own expensive model with your whole context, and the hook refuses it.
 

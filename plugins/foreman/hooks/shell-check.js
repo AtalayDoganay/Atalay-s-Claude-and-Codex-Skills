@@ -305,4 +305,4 @@ function check(command, shell = 'bash') {
   return { readOnly: true, reason: '' };
 }
 
-module.exports = { check };
+module.exports = { check, lex, base, segmentIsRead };

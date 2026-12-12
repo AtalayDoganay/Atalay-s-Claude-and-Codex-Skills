@@ -9,9 +9,10 @@
 const fs = require('fs');
 const path = require('path');
 
-const [home, filter = ''] = process.argv.slice(2);
+function codexUsage(home, filter = '') {
 const files = [];
 (function walk(dir) {
+  if (!fs.existsSync(dir)) return;
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const p = path.join(dir, e.name);
     if (e.isDirectory()) walk(p);
@@ -35,4 +36,11 @@ for (const f of files) {
     output: u.output_tokens || 0, reasoning: u.reasoning_output_tokens || 0,
   });
 }
-console.log(JSON.stringify(runs, null, 2));
+return runs;
+}
+
+module.exports = { codexUsage };
+if (require.main === module) {
+  const [home, filter] = process.argv.slice(2);
+  console.log(JSON.stringify(codexUsage(home, filter), null, 2));
+}

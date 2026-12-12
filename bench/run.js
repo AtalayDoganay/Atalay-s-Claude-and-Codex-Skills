@@ -7,12 +7,15 @@
 //   node bench/run.js --host claude --arm foreman  --task small --model fable --effort high --out runs/x
 //   node bench/run.js --host codex  --arm baseline --task small --model gpt-6.2-sol --effort xhigh --out runs/y
 //
-// Codex runs read CODEX_HOME from the environment, so the foreman arm can use a
-// home with the plugin installed and the baseline arm one without it.
+// Arms: baseline (no plugin), foreman (Claude workers only), and on Claude
+// foreman-codex (the Codex worker on, Claude workers beside it).
+// Codex reads CODEX_HOME from the environment: the Codex foreman arm uses a home
+// with the plugin installed, and foreman-codex counts its Codex jobs from it.
 
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { codexUsage } = require('./codex-usage');
 
 const TASKS = {
   tiny: 'Change the page title and the h1 heading from "Counter" to "Click Counter".',
@@ -28,12 +31,12 @@ const TASKS = {
 TASKS.combo = [TASKS.debug, TASKS.small, TASKS.medium].join('\n\n');
 
 // The hook's deny reasons, not the skill text (whose description also says "Foreman mode:").
-const DENIAL = /Foreman mode: (you are the foreman|`|this spawn|a fork|workers do)|Foreman hook error/;
+const DENIAL = /Foreman mode: (you are the foreman|`|this spawn|a fork|workers do|the Codex worker is off|run the Codex worker|a Codex job takes|quote the heredoc|name the tier)|Foreman hook error/;
 
 const args = {};
 for (let i = 2; i < process.argv.length; i += 2) args[process.argv[i].replace(/^--/, '')] = process.argv[i + 1];
 const { host = 'claude', arm = 'foreman', task = 'small', model, effort, out, prompt: customPrompt } = args;
-if (!out || !TASKS[task]) throw new Error('usage: --host claude|codex --arm foreman|baseline --task tiny|small|medium|debug|combo --model M --effort E --out DIR');
+if (!out || !TASKS[task]) throw new Error('usage: --host claude|codex --arm foreman|foreman-codex|baseline --task tiny|small|medium|debug|combo --model M --effort E --out DIR');
 
 const ROOT = path.resolve(__dirname, '..');
 const PLUGIN = path.join(ROOT, 'plugins', 'foreman');
@@ -55,9 +58,12 @@ if (host === 'claude') {
   // Full shell for a throwaway fixture copy, the same in both arms. Hook denials still beat allow rules.
   if (model) a.push('--model', model);
   if (effort) a.push('--effort', effort);
-  if (arm === 'foreman') a.push('--plugin-dir', PLUGIN);
+  if (arm !== 'baseline') a.push('--plugin-dir', PLUGIN);
+  // The foreman arm measures Claude workers alone, as before the Codex worker existed.
+  const env = { ...process.env, FOREMAN_CODEX: arm === 'foreman-codex' ? '' : 'off' };
+  if (arm === 'foreman-codex' && !env.CODEX_HOME) throw new Error('foreman-codex needs CODEX_HOME, to count its Codex jobs');
   const win = process.platform === 'win32';
-  r = spawnSync('claude', win ? a.map(x => `"${x}"`) : a, { cwd: work, input: prompt, encoding: 'utf8', maxBuffer: 1 << 28, timeout: 30 * 60e3, shell: win });
+  r = spawnSync('claude', win ? a.map(x => `"${x}"`) : a, { cwd: work, env, input: prompt, encoding: 'utf8', maxBuffer: 1 << 28, timeout: 30 * 60e3, shell: win });
 } else {
   const a = ['exec', '--json', '--sandbox', 'workspace-write', '--skip-git-repo-check'];
   if (arm === 'foreman') a.push('--dangerously-bypass-hook-trust');
@@ -75,6 +81,7 @@ const summary = host === 'claude' ? summarizeClaude(events) : summarizeCodex(eve
 const tests = spawnSync('npm', ['test'], { cwd: work, encoding: 'utf8', shell: process.platform === 'win32' });
 const pass = /ℹ pass (\d+)/.exec(tests.stdout || '');
 const fail = /ℹ fail (\d+)/.exec(tests.stdout || '');
+if (arm === 'foreman-codex') summary.codexUsage = codexUsage(process.env.CODEX_HOME, work)[path.basename(outDir)] || [];
 Object.assign(summary, {
   host, arm, task, model, effort, exitCode: r.status, seconds: Math.round((Date.now() - started) / 1000),
   fixtureTests: { pass: pass ? +pass[1] : null, fail: fail ? +fail[1] : null, ok: tests.status === 0 },
@@ -93,6 +100,8 @@ function summarizeClaude(events) {
   const mainCalls = [];
   const spawns = [];
   const denials = [];
+  const codexJobs = [];
+  const codexReports = [];
   const ids = new Map();
   for (const e of events) {
     const content = e.message && Array.isArray(e.message.content) ? e.message.content : [];
@@ -100,9 +109,16 @@ function summarizeClaude(events) {
       if (c.type === 'tool_use') {
         ids.set(c.id, c.name);
         if (!e.parent_tool_use_id) mainCalls.push(`${c.name}: ${short(c.input || {})}`);
+        if (c.name === 'Bash' && /codex-worker\.js/.test(c.input.command || '') && !e.parent_tool_use_id) {
+          codexJobs.push({ tier: (/--tier (\w+)/.exec(c.input.command) || [])[1], background: Boolean(c.input.run_in_background), timeout: c.input.timeout, brief: String(c.input.command).split('\n').slice(1, 6).join(' | ').slice(0, 300) });
+        }
         if (c.name === 'Agent' || c.name === 'Task') {
           spawns.push({ by: e.parent_tool_use_id ? 'worker' : 'main', subagent_type: c.input.subagent_type, model: c.input.model, effort: c.input.effort, brief: String(c.input.prompt || '').slice(0, 300) });
         }
+      }
+      if (c.type === 'tool_result') {
+        const stats = /-- codex [^\n"\\]+/.exec(JSON.stringify(c.content));
+        if (stats) codexReports.push(stats[0]);
       }
       if (c.type === 'tool_result' && c.is_error) {
         const text = JSON.stringify(c.content);
@@ -115,7 +131,7 @@ function summarizeClaude(events) {
   for (const [m, u] of Object.entries(result.modelUsage || {})) {
     byModel[m] = { costUSD: +(u.costUSD || 0).toFixed(4), in: u.inputTokens, out: u.outputTokens, cacheRead: u.cacheReadInputTokens, cacheWrite: u.cacheCreationInputTokens };
   }
-  return { costUSD: +(result.total_cost_usd || 0).toFixed(4), byModel, turns: result.num_turns, mainCalls, spawns, denials, finalText: String(result.result || '').slice(0, 600) };
+  return { costUSD: +(result.total_cost_usd || 0).toFixed(4), byModel, turns: result.num_turns, mainCalls, spawns, codexJobs, codexReports, denials, finalText: String(result.result || '').slice(0, 600) };
 }
 
 function summarizeCodex(events) {

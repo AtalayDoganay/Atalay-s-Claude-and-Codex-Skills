@@ -11,9 +11,16 @@ const PLUGIN = path.join(__dirname, '..', 'plugins', 'foreman');
 const HOOK = path.join(PLUGIN, 'hooks', 'foreman.js');
 const HOOKS_JSON = JSON.parse(fs.readFileSync(path.join(PLUGIN, 'hooks', 'hooks.json'), 'utf8'));
 
-function run(event, input, host = 'claude') {
+// No Codex CLI on PATH unless a test adds one: the hook's text depends on it.
+function baseEnv(extra = {}) {
+  const env = { ...process.env, CLAUDE_PLUGIN_ROOT: PLUGIN, PATH: path.dirname(process.execPath), ...extra };
+  delete env.Path; delete env.FOREMAN_CODEX_BIN; delete env.FOREMAN_CODEX; delete env.FOREMAN_WORKER;
+  return Object.assign(env, extra);
+}
+
+function run(event, input, host = 'claude', extra = {}) {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'foreman-'));
-  const env = { ...process.env, CLAUDE_PLUGIN_ROOT: PLUGIN };
+  const env = baseEnv(extra);
   delete env.PLUGIN_DATA; delete env.CLAUDE_PLUGIN_DATA;
   // Codex sets both variables (seen live on codex-cli 0.173); Claude Code sets only its own.
   env.CLAUDE_PLUGIN_DATA = data;
@@ -81,7 +88,7 @@ test('claude: SubagentStart adds nothing (worker.md carries the rules)', () => {
 // --- pause / resume, only from the user's own prompt ---
 test('foreman off / on toggles the gate for this session only', () => {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'foreman-'));
-  const env = { ...process.env, CLAUDE_PLUGIN_ROOT: PLUGIN, CLAUDE_PLUGIN_DATA: data };
+  const env = baseEnv({ CLAUDE_PLUGIN_DATA: data });
   delete env.PLUGIN_DATA;
   const edit = { tool_name: 'Edit', tool_input: {} };
   assert.match(runIn(env, 'UserPromptSubmit', { prompt: 'foreman off' }).additionalContext, /paused/);
@@ -135,15 +142,15 @@ test('codex v2 spawn: no fork_turns means a full fork, so it is refused', () => 
 
 // --- failure modes ---
 test('garbled input on PreToolUse fails closed', () => {
-  const env = { ...process.env, CLAUDE_PLUGIN_ROOT: PLUGIN };
+  const env = baseEnv();
   assert.ok(denied(runIn(env, 'PreToolUse', 'not json')));
 });
 test('garbled input elsewhere stays silent', () => {
-  const env = { ...process.env, CLAUDE_PLUGIN_ROOT: PLUGIN };
+  const env = baseEnv();
   assert.strictEqual(runIn(env, 'UserPromptSubmit', 'not json'), null);
 });
 test('a UTF-8 BOM in the input is tolerated (Windows)', () => {
-  const env = { ...process.env, CLAUDE_PLUGIN_ROOT: PLUGIN };
+  const env = baseEnv();
   const o = runIn(env, 'PreToolUse', '﻿' + JSON.stringify({ session_id: 's', tool_name: 'Edit', tool_input: {} }));
   assert.ok(denied(o));
 });
@@ -163,4 +170,97 @@ test('hooks.json PreToolUse matcher covers every tool the gate handles', () => {
   const re = new RegExp(HOOKS_JSON.hooks.PreToolUse[0].matcher);
   for (const t of ['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'apply_patch', 'Bash', 'PowerShell', 'shell', 'exec_command', 'Agent', 'Task', 'spawn_agent']) assert.ok(re.test(t), t);
   for (const t of ['Read', 'Grep', 'mcp__x__shell_run']) assert.ok(!re.test(t), t);
+});
+
+
+// --- the Codex worker, Claude Code side ---
+const FAKE_CODEX = path.join(__dirname, 'fixtures', 'fake-codex.js');
+const WITH_CODEX = { FOREMAN_CODEX_BIN: FAKE_CODEX };
+const SCRIPT = path.join(PLUGIN, 'scripts', 'codex-worker.js').split(path.sep).join('/');
+const job = (extra = '', body = 'Goal: add reset()\nDone when: npm test passes') =>
+  `node "${SCRIPT}" --tier quick${extra} <<'BRIEF'\n${body}\nBRIEF`;
+const bash = (command, more = { timeout: 600000 }) => ({ tool_name: 'Bash', tool_input: { command, ...more } });
+
+test('codex worker: session start and reminder name the command when Codex is installed', () => {
+  const start = run('SessionStart', { source: 'startup' }, 'claude', WITH_CODEX).additionalContext;
+  assert.match(start, /Codex worker: on/);
+  assert.ok(start.includes(SCRIPT), 'absolute script path, forward slashes');
+  const reminder = run('UserPromptSubmit', { prompt: 'add a button' }, 'claude', WITH_CODEX).additionalContext;
+  assert.match(reminder, /First choice, the Codex worker/);
+  assert.match(reminder, /haiku\/low/, 'Claude workers stay available');
+  assert.ok(reminder.length < 900, `reminder is ${reminder.length} chars`);
+});
+test('codex worker: off when the CLI is missing or FOREMAN_CODEX=off', () => {
+  assert.match(run('SessionStart', { source: 'startup' }).additionalContext, /Codex worker: off \(the Codex CLI is not on PATH\)/);
+  assert.match(run('SessionStart', { source: 'startup' }, 'claude', { ...WITH_CODEX, FOREMAN_CODEX: 'off' }).additionalContext, /FOREMAN_CODEX=off/);
+  assert.doesNotMatch(run('UserPromptSubmit', { prompt: 'x' }).additionalContext, /Codex/);
+  assert.doesNotMatch(run('SessionStart', { source: 'startup' }, 'codex', WITH_CODEX).additionalContext, /Codex worker: on/);
+});
+test('codex worker: a well-formed job is allowed; the brief is never parsed as commands', () => {
+  assert.strictEqual(run('PreToolUse', bash(job()), 'claude', WITH_CODEX), null);
+  assert.strictEqual(run('PreToolUse', bash(job(), { run_in_background: true }), 'claude', WITH_CODEX), null);
+  assert.strictEqual(run('PreToolUse', bash(job(' --model gpt-6.2-sol --effort high', 'Rules: never `rm -rf`; $(no) "quotes"')), 'claude', WITH_CODEX), null);
+});
+test('codex worker: read-only commands may share the call (inspect in the same turn)', () => {
+  assert.strictEqual(run('PreToolUse', bash(job() + '\ngit diff; git status --short'), 'claude', WITH_CODEX), null);
+  assert.strictEqual(run('PreToolUse', bash('git ls-files && ' + job()), 'claude', WITH_CODEX), null);
+});
+test('codex worker: needs a long timeout or the background', () => {
+  const o = run('PreToolUse', bash(job(), {}), 'claude', WITH_CODEX);
+  assert.ok(denied(o));
+  assert.match(o.permissionDecisionReason, /timeout: 600000/);
+});
+test('codex worker: anything beyond the one job is refused', () => {
+  const tries = [
+    job() + '\nrm -rf src',                                   // a command after the heredoc
+    `node "${SCRIPT}" --tier quick <<'BRIEF'\nx\nBRIEF\n; touch y`,
+    job() + '\ngit diff > review.txt',                         // read, but redirected to a file
+    job() + '\nnpm test',                                      // the foreman running tests itself
+    job() + '\n' + job(),                                      // two jobs in one call
+    `${job().split('\n')[0].replace(" <<'BRIEF'", '')} < brief.txt && npm install`,
+    `node "${SCRIPT}" --tier quick > out.txt <<'BRIEF'\nx\nBRIEF`,  // a file write
+    `node "${SCRIPT}" --tier quick <<BRIEF\n$(touch pwned)\nBRIEF`, // unquoted: the body would run
+    `node "./codex-worker.js" --tier quick <<'BRIEF'\nx\nBRIEF`,    // some other script of that name
+    `node "${SCRIPT}" --tier quick --sandbox danger-full-access <<'BRIEF'\nx\nBRIEF`,
+    `node "${SCRIPT}" <<'BRIEF'\nx\nBRIEF`,                         // no tier
+  ];
+  for (const command of tries) assert.ok(denied(run('PreToolUse', bash(command), 'claude', WITH_CODEX)), command);
+  const ps = run('PreToolUse', { tool_name: 'PowerShell', tool_input: { command: `@'\nx\n'@ | node "${SCRIPT}" --tier quick`, timeout: 600000 } }, 'claude', WITH_CODEX);
+  assert.match(ps.permissionDecisionReason, /Bash tool/);
+});
+test('codex worker: a git-bash style path to the same script is accepted', { skip: process.platform !== 'win32' }, () => {
+  const posix = SCRIPT.replace(/^([A-Za-z]):/, (m, d) => '/' + d.toLowerCase());
+  assert.strictEqual(run('PreToolUse', bash(job().replace(SCRIPT, posix)), 'claude', WITH_CODEX), null);
+});
+test('codex worker: reading the script is just a read', () => {
+  assert.strictEqual(run('PreToolUse', bash(`cat "${SCRIPT}"`, {}), 'claude', WITH_CODEX), null);
+});
+test('codex worker: refused when Codex is off, with the Claude worker recipe', () => {
+  const o = run('PreToolUse', bash(job()), 'claude');
+  assert.ok(denied(o));
+  assert.match(o.permissionDecisionReason, /Codex worker is off.*foreman:worker/);
+});
+test('codex worker: a Claude worker may not hand its job on to Codex', () => {
+  assert.ok(denied(run('PreToolUse', { ...bash(job()), agent_id: 'w1' }, 'claude', WITH_CODEX)));
+});
+test('foreman codex off / on, only from the user prompt', () => {
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'foreman-'));
+  const env = baseEnv({ ...WITH_CODEX, CLAUDE_PLUGIN_DATA: data });
+  const t = { transcript_path: 'C:\\Users\\u\\.claude\\projects\\p\\abc.jsonl' };
+  assert.match(runIn(env, 'UserPromptSubmit', { ...t, prompt: 'foreman codex off' }).additionalContext, /off for this session \(the user turned it off\)/);
+  assert.doesNotMatch(runIn(env, 'UserPromptSubmit', { ...t, prompt: 'add a button' }).additionalContext, /Codex/);
+  assert.ok(denied(runIn(env, 'PreToolUse', { ...t, ...bash(job()) })));
+  assert.ok(denied(runIn(env, 'PreToolUse', { ...t, tool_name: 'Edit', tool_input: {} })), 'the foreman gate itself stays on');
+  assert.match(runIn(env, 'UserPromptSubmit', { ...t, prompt: 'Foreman codex on' }).additionalContext, /Codex worker is on/);
+  assert.strictEqual(runIn(env, 'PreToolUse', { ...t, ...bash(job()) }), null);
+});
+
+// --- inside a Codex run that the Codex worker started ---
+test('FOREMAN_WORKER=1: a foreman hook in Codex lets the worker write, and adds nothing', () => {
+  const w = { FOREMAN_WORKER: '1' };
+  assert.strictEqual(run('PreToolUse', { tool_name: 'apply_patch', tool_input: { command: 'x' } }, 'codex', w), null);
+  assert.strictEqual(run('PreToolUse', { tool_name: 'exec_command', tool_input: { cmd: 'npm test' } }, 'codex', w), null);
+  assert.strictEqual(run('UserPromptSubmit', { prompt: 'Goal: x' }, 'codex', w), null);
+  assert.strictEqual(run('SessionStart', { source: 'startup' }, 'codex', w), null);
+  assert.ok(denied(run('PreToolUse', { tool_name: 'spawn_agent', tool_input: { model: 'gpt-6-luna', reasoning_effort: 'low', fork_turns: 'none' } }, 'codex', w)));
 });

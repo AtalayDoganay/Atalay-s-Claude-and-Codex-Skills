@@ -2,14 +2,22 @@
 'use strict';
 // Foreman hook: one entry for every event, on Claude Code and Codex.
 // The main agent (no agent_id in the hook input) plans and inspects; workers
-// (subagents, which carry agent_id) do the edits, builds and tests.
+// (subagents, which carry agent_id) do the edits, builds and tests. On Claude
+// Code a worker can also be a Codex run (scripts/codex-worker.js), which spends
+// the user's Codex plan instead of Claude's.
 
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { check } = require('./shell-check');
+const { check, lex, base, segmentIsRead } = require('./shell-check');
+const { findCodex } = require('../scripts/find-codex');
 
 const ROOT = path.resolve(__dirname, '..');
+const CODEX_WORKER = path.join(ROOT, 'scripts', 'codex-worker.js');
+// Forward slashes: bash keeps them inside double quotes, and node accepts them on Windows.
+const CODEX_CMD = `node "${CODEX_WORKER.split(path.sep).join('/')}" --tier quick|standard|deep <<'BRIEF'`;
+// The codex-worker.js run sets this, so a foreman hook installed in Codex knows it is the worker.
+const WORKER_ENV = process.env.FOREMAN_WORKER === '1';
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'apply_patch']);
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'shell', 'exec_command', 'local_shell', 'unified_exec']);
@@ -18,10 +26,16 @@ const CODEX_TOOLS = new Set(['apply_patch', 'shell', 'exec_command', 'local_shel
 
 // Codex tells the hook which model the session runs, so the tiers can name it.
 const REMINDER = {
-  claude: () => 'Foreman mode: you plan, brief and inspect; workers write. Code changes, builds and tests go to ' +
-    'Agent(subagent_type "foreman:worker") with a tier: quick = haiku/low, standard = sonnet/medium, ' +
-    'deep = opus/high, and a Goal / Where / Rules / Done-when brief. Spawn in the foreground, wait for the report, ' +
-    'then inspect with one git diff before you report done.',
+  claude: (model, codex) => codex
+    ? 'Foreman mode: you plan, brief and inspect; workers write. Code changes, builds and tests go to a worker ' +
+      'with a tier (quick, standard, deep) and a Goal / Where / Rules / Done-when brief. First choice, the Codex ' +
+      `worker (it spends the Codex plan, not Claude's): Bash, timeout 600000, \`${CODEX_CMD}\`, the brief, BRIEF. ` +
+      'For a job beside it, or when Codex fails: Agent(subagent_type "foreman:worker"), quick = haiku/low, ' +
+      'standard = sonnet/medium, deep = opus/high. Wait for the report, then inspect with one git diff before you report done.'
+    : 'Foreman mode: you plan, brief and inspect; workers write. Code changes, builds and tests go to ' +
+      'Agent(subagent_type "foreman:worker") with a tier: quick = haiku/low, standard = sonnet/medium, ' +
+      'deep = opus/high, and a Goal / Where / Rules / Done-when brief. Spawn in the foreground, wait for the report, ' +
+      'then inspect with one git diff before you report done.',
   codex: (model = 'your model') => 'Foreman mode: the user asks you to delegate. You plan, brief and inspect; ' +
     `workers write. Code changes, builds and tests go to spawn_agent with a tier: quick = gpt-6-luna/low, ` +
     `standard = ${model}/low, deep = ${model}/high, fork_turns "none", and a Goal / Where / Rules / Done-when ` +
@@ -31,7 +45,7 @@ const REMINDER = {
 const USER_SWITCH = ' Only the user can pause foreman mode, by typing `foreman off`.';
 
 const SPAWN_HINT = {
-  claude: () => 'Agent(subagent_type: "foreman:worker", model: "haiku"|"sonnet"|"opus", effort: "low"|"medium"|"high", run_in_background: false, prompt: <brief>)',
+  claude: (model, codex) => (codex ? `the Codex worker (Bash, timeout 600000: ${CODEX_CMD} <brief> BRIEF) or ` : '') + 'Agent(subagent_type: "foreman:worker", model: "haiku"|"sonnet"|"opus", effort: "low"|"medium"|"high", run_in_background: false, prompt: <brief>)',
   codex: (model = '<your model>') => `spawn_agent(model: "gpt-6-luna"|"${model}", reasoning_effort: "low"|"high", fork_turns: "none", message: <brief>)`,
 };
 
@@ -60,25 +74,22 @@ function body(file) {
   return fs.readFileSync(path.join(ROOT, file), 'utf8').replace(/^---[\s\S]*?\n---\s*/, '').trim();
 }
 
-// ---------- per-session pause, set only from a user prompt ----------
-function stateDir(host) {
+// ---------- per-session switches, set only from a user prompt ----------
+// kind "paused": foreman mode off. kind "codex-off": no Codex worker.
+function flagFile(host, sessionId, kind) {
   const dir = host === 'codex'
     ? process.env.PLUGIN_DATA || path.join(os.homedir(), '.codex', 'foreman')
     : process.env.CLAUDE_PLUGIN_DATA || path.join(os.homedir(), '.claude', 'foreman');
-  return path.join(dir, 'paused');
-}
-
-function pauseFile(host, sessionId) {
   const safe = String(sessionId || 'no-session').replace(/[^\w.-]/g, '_');
-  return path.join(stateDir(host), safe);
+  return path.join(dir, kind, safe);
 }
 
-function isPaused(host, sessionId) {
-  return fs.existsSync(pauseFile(host, sessionId));
+function isPaused(host, sessionId, kind = 'paused') {
+  return fs.existsSync(flagFile(host, sessionId, kind));
 }
 
-function setPaused(host, sessionId, paused) {
-  const file = pauseFile(host, sessionId);
+function setPaused(host, sessionId, paused, kind = 'paused') {
+  const file = flagFile(host, sessionId, kind);
   if (paused) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, new Date().toISOString());
@@ -87,25 +98,90 @@ function setPaused(host, sessionId, paused) {
   }
 }
 
+// ---------- the Codex worker (Claude Code only) ----------
+// Why the Codex worker is off for this session, or '' when it is on.
+function codexOff(host, sessionId) {
+  if (host !== 'claude') return 'it is for Claude Code sessions';
+  if (/^(off|0|false)$/i.test(process.env.FOREMAN_CODEX || '')) return 'FOREMAN_CODEX=off is set';
+  if (isPaused(host, sessionId, 'codex-off')) return 'the user turned it off';
+  if (!findCodex()) return 'the Codex CLI is not on PATH';
+  return '';
+}
+
+function codexNote(host, sessionId) {
+  if (host !== 'claude') return '';
+  const off = codexOff(host, sessionId);
+  return off
+    ? `\n\nCodex worker: off (${off}). Send every job to a Claude worker.`
+    : `\n\nCodex worker: on. Run it with the Bash tool, timeout 600000:\n${CODEX_CMD}\n<the brief>\nBRIEF`;
+}
+
+function samePath(a, b) {
+  const norm = p => {
+    let s = String(p || '').replace(/\\/g, '/').replace(/^\/([a-z])\//i, '$1:/');
+    if (process.platform === 'win32') s = s.toLowerCase();
+    return path.posix.normalize(s);
+  };
+  return norm(a) === norm(b);
+}
+
+// A shell command that runs codex-worker.js: '' when it is a well-formed job,
+// otherwise what to fix. The brief rides in a quoted heredoc, which runs nothing.
+// Read-only commands may share the call (a `git diff` after the job saves a turn).
+function codexJobProblem(command, tool) {
+  const example = `${CODEX_CMD}\n<the brief>\nBRIEF`;
+  if (tool !== 'Bash') return `run the Codex worker with the Bash tool: ${example}`;
+  const text = Array.isArray(command) ? command.join(' ') : String(command);
+  // An unquoted heredoc expands $(...) in its body: only a quoted one passes the brief as plain text.
+  if (/<<-?[ \t]*[^'"\\\s<]/.test(text.replace(/<<</g, ''))) {
+    return `quote the heredoc delimiter, <<'BRIEF', so nothing in the brief runs: ${example}`;
+  }
+  const { segments, write } = lex(text, 'bash');
+  const jobs = segments.filter(w => w.some(x => /codex-worker\.js/.test(x)));
+  const job = jobs.length === 1 && !write ? jobs[0] : null;
+  if (!job || base(job[0]) !== 'node' || !samePath(job[1], CODEX_WORKER)) {
+    return `run one Codex job per call, no redirects, with the brief as a heredoc: ${example}`;
+  }
+  const other = segments.find(w => w !== job && !segmentIsRead(w, 'bash'));
+  if (other) return `only read-only commands may share the call with a Codex job, and \`${other[0]}\` is not one. Send it to a worker: ${example}`;
+  const flags = job.slice(2);
+  for (let k = 0; k < flags.length; k += 2) {
+    if (!/^--(tier|model|effort|minutes)$/.test(flags[k]) || !/^[\w.-]+$/.test(flags[k + 1] || '')) {
+      return `\`${flags[k]}\` is not a Codex worker option (--tier, --model, --effort, --minutes): ${example}`;
+    }
+  }
+  if (!/--tier (quick|standard|deep)\b/.test(flags.join(' '))) return `name the tier: ${example}`;
+  return '';
+}
+
 // ---------- events ----------
 function onSessionStart(input, host) {
   if (isPaused(host, input.session_id)) return;
-  context('SessionStart', body('skills/foreman/SKILL.md'));
+  context('SessionStart', body('skills/foreman/SKILL.md') + codexNote(host, input.session_id));
 }
 
 function onUserPromptSubmit(input, host) {
-  const toggle = /^\s*\/?foreman\s+(off|on|status)\s*[.!]?\s*$/i.exec(String(input.prompt || ''));
+  const toggle = /^\s*\/?foreman\s+(codex\s+)?(off|on|status)\s*[.!]?\s*$/i.exec(String(input.prompt || ''));
+  if (toggle && toggle[1]) {
+    const cmd = toggle[2].toLowerCase();
+    if (cmd !== 'status') setPaused(host, input.session_id, cmd === 'off', 'codex-off');
+    const off = codexOff(host, input.session_id);
+    context('UserPromptSubmit', (off ? `The Codex worker is off for this session (${off}). Send jobs to Claude workers.`
+      : `The Codex worker is on for this session. Run it with the Bash tool, timeout 600000:\n${CODEX_CMD}\n<the brief>\nBRIEF`) +
+      ' Tell the user in one line.');
+    return;
+  }
   if (toggle) {
-    const cmd = toggle[1].toLowerCase();
+    const cmd = toggle[2].toLowerCase();
     if (cmd !== 'status') setPaused(host, input.session_id, cmd === 'off');
     const paused = isPaused(host, input.session_id);
     context('UserPromptSubmit', paused
       ? 'The user paused foreman mode for this session. Edit files and run commands yourself until they type `foreman on`. Confirm in one line.'
-      : 'Foreman mode is on for this session. Confirm in one line.\n\n' + (cmd === 'on' ? body('skills/foreman/SKILL.md') : ''));
+      : 'Foreman mode is on for this session. Confirm in one line.\n\n' + (cmd === 'on' ? body('skills/foreman/SKILL.md') + codexNote(host, input.session_id) : ''));
     return;
   }
   if (isPaused(host, input.session_id)) return;
-  context('UserPromptSubmit', REMINDER[host](input.model));
+  context('UserPromptSubmit', REMINDER[host](input.model, !codexOff(host, input.session_id)));
 }
 
 function onSubagentStart(input, host) {
@@ -117,8 +193,11 @@ function onSubagentStart(input, host) {
 function onPreToolUse(input, host) {
   const tool = input.tool_name || '';
   const args = input.tool_input || {};
-  const inWorker = Boolean(input.agent_id);
-  const hint = SPAWN_HINT[host](input.model);
+  const inWorker = Boolean(input.agent_id) || WORKER_ENV;
+  const codex = !codexOff(host, input.session_id);
+  const hint = SPAWN_HINT[host](input.model, codex);
+  const command = args.command ?? args.cmd ?? '';
+  const runsCodexWorker = SHELL_TOOLS.has(tool) && /codex-worker\.js/.test(JSON.stringify(command));
 
   if (SPAWN_TOOLS.has(tool)) {
     if (inWorker) return deny('Foreman mode: workers do their job themselves. When it needs splitting, stop and say so in your report; the foreman decides.');
@@ -135,16 +214,29 @@ function onPreToolUse(input, host) {
     return;
   }
 
-  if (inWorker || isPaused(host, input.session_id)) return;
+  if (inWorker) {
+    if (runsCodexWorker && !check(command).readOnly) return deny('Foreman mode: workers do their job themselves. When it needs splitting, stop and say so in your report; the foreman decides.');
+    return;
+  }
+  if (isPaused(host, input.session_id)) return;
 
   if (EDIT_TOOLS.has(tool)) {
     return deny(`Foreman mode: you are the foreman; workers write the code. Send this change, batched with any related edits, to a worker: ${hint}. Brief: Goal / Where / Rules / Done when.${USER_SWITCH}`);
   }
 
   if (SHELL_TOOLS.has(tool)) {
-    const command = args.command ?? args.cmd ?? '';
     const shell = tool === 'PowerShell' || (host === 'codex' && process.platform === 'win32') ? 'powershell' : 'bash';
     const res = check(command, shell);
+    if (!res.readOnly && runsCodexWorker && host === 'claude') {
+      // Delegation, not foreman labour: allowed in one exact shape.
+      if (!codex) return deny(`Foreman mode: the Codex worker is off (${codexOff(host, input.session_id)}). Send the job to a Claude worker: ${SPAWN_HINT.claude()}`);
+      const problem = codexJobProblem(command, tool);
+      if (problem) return deny(`Foreman mode: ${problem}`);
+      if (args.run_in_background !== true && !(Number(args.timeout) >= 300000)) {
+        return deny('Foreman mode: a Codex job takes minutes and the Bash default timeout is 2. Send the same command with timeout: 600000, or with run_in_background: true when Claude workers run beside it.');
+      }
+      return;
+    }
     if (!res.readOnly) {
       const shown = (Array.isArray(command) ? command.join(' ') : String(command)).slice(0, 120);
       return deny(`Foreman mode: \`${shown}\` is not read-only (${res.reason}). Writes, installs, builds and tests go to a worker; a quick worker can run a command and report its result: ${hint}.${USER_SWITCH}`);
@@ -170,7 +262,8 @@ const host = detectHost(input || {});
 
 try {
   if (!input) throw new Error('unreadable hook input');
-  if (event === 'SessionStart') onSessionStart(input, host);
+  if (WORKER_ENV && event !== 'PreToolUse') { /* a Codex worker run: the brief is its context */ }
+  else if (event === 'SessionStart') onSessionStart(input, host);
   else if (event === 'UserPromptSubmit') onUserPromptSubmit(input, host);
   else if (event === 'PreToolUse') onPreToolUse(input, host);
   else if (event === 'SubagentStart') onSubagentStart(input, host);
